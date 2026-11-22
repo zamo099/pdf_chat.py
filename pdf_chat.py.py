@@ -14,6 +14,7 @@ MODEL = "qwen2.5:7b"
 MAX_CHARS = 6000
 RECENT_MESSAGES = 12
 MAX_RETRIEVED_MEMORIES = 5
+CONTEXT_SIZE = 8192
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "qwen_memory.db")
@@ -401,11 +402,17 @@ while True:
         "content": question
     })
 
+    # KEEP THE LIVE CHAT FROM GROWING FOREVER
+
+    if len(messages) > RECENT_MESSAGES + 1:
+         messages = [messages[0]] + messages[-RECENT_MESSAGES:]
+
     try:
 
         response = ollama.chat(
             model=MODEL,
-            messages=messages
+            messages=messages,
+            options={"num_ctx": CONTEXT_SIZE}
         )
 
         answer = response["message"]["content"]
