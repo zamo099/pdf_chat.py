@@ -1,0 +1,15 @@
+# Keep private databases out of GitHub
+*.db
+*.sqlite
+*.sqlite3
+
+# Ignore Python temporary files
+__pycache__/
+*.pyc
+
+# Ignore virtual environments
+.venv/
+venv/
+
+# Ignore private environment settings
+.env
