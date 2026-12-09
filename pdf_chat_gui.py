@@ -258,25 +258,41 @@ class QwenApp(ctk.CTk):
         self.geometry("900x700")
         self.minsize(600, 450)
         icon_path = os.path.join(BASE_DIR, "qwen.ico")
-        self.iconbitmap(icon_path)
-        self.after(200, lambda: self.iconbitmap(icon_path))
-        
+        try:
+            self.iconbitmap(icon_path)
+            self.after(200, lambda: self.iconbitmap(icon_path))
+        except (OSError, ctk.TclError):
+            # The icon is cosmetic; continue if it is unavailable.
+            pass
 
         self.document_text = ""
         self.document_name = ""
         self.busy = False
         self.results = queue.Queue()
 
-        initialise_database()
-        self.session_id = get_latest_session()
+        try:
+            initialise_database()
+            self.session_id = get_latest_session()
+        except sqlite3.Error as error:
+            self.destroy()
+            raise RuntimeError(
+                f"Could not open the conversation database at {DB_PATH}: {error}"
+            ) from error
 
         self.messages = [
             {"role": "system", "content": self.build_system_prompt()}
         ]
-        self.messages.extend(load_recent_messages(self.session_id))
+        try:
+            self.messages.extend(load_recent_messages(self.session_id))
+        except sqlite3.Error as error:
+            self.history_error = f"Conversation history could not be loaded: {error}"
+        else:
+            self.history_error = ""
 
         self.build_ui()
         self.show_history()
+        if self.history_error:
+            self.append(f"{self.history_error}\n\n", "info")
         self.check_results()
 
     # ---------- system prompt ----------
@@ -505,10 +521,13 @@ Document content:
         self.append(f"You: {question}\n\n", "user")
 
         # Look up older memories
-        memories = search_memories(question, self.session_id)
-
-        if any(phrase in question.lower() for phrase in RECALL_PHRASES):
-            memories = get_last_other_messages(self.session_id) + list(memories)
+        try:
+            memories = search_memories(question, self.session_id)
+            if any(phrase in question.lower() for phrase in RECALL_PHRASES):
+                memories = get_last_other_messages(self.session_id) + list(memories)
+        except sqlite3.Error as error:
+            memories = []
+            self.append(f"Memory lookup failed: {error}\n\n", "info")
 
         memory_context = format_memories(memories)
 
@@ -525,11 +544,14 @@ Document content:
         self.status.configure(text="Qwen is thinking...")
 
         import threading
-        threading.Thread(
-            target=self.ask_model,
-            args=(question, list(self.messages)),
-            daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=self.ask_model,
+                args=(question, list(self.messages)),
+                daemon=True
+            ).start()
+        except RuntimeError as error:
+            self.on_error(f"Could not start the AI request: {error}")
 
     def ask_model(self, question, messages_snapshot):
         try:
@@ -556,13 +578,19 @@ Document content:
 
         except queue.Empty:
             pass
-
-        self.after(100, self.check_results)
+        except (sqlite3.Error, ctk.TclError, RuntimeError) as error:
+            self.append(f"Could not finish processing the response: {error}\n\n", "info")
+            self.finish_request()
+        finally:
+            if self.winfo_exists():
+                self.after(100, self.check_results)
 
     def on_answer(self, question, answer):
-
-        save_message(self.session_id, "user", question)
-        save_message(self.session_id, "assistant", answer)
+        try:
+            save_message(self.session_id, "user", question)
+            save_message(self.session_id, "assistant", answer)
+        except sqlite3.Error as error:
+            self.append(f"Reply could not be saved to conversation history: {error}\n\n", "info")
 
         self.messages.append({"role": "assistant", "content": answer})
 
@@ -597,5 +625,10 @@ if __name__ == "__main__":
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
 
-    app = QwenApp()
-    app.mainloop()
+    try:
+        app = QwenApp()
+        app.mainloop()
+    except (RuntimeError, sqlite3.Error) as error:
+        from tkinter import messagebox
+
+        messagebox.showerror("Qwen startup error", str(error))
