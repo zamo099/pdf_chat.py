@@ -21,6 +21,7 @@ DB_PATH = os.path.join(BASE_DIR, "qwen_memory.db")
 
 document_text = ""
 document_name = ""
+full_document_text = ""
 
 # ==========================================
 # DATABASE
@@ -276,14 +277,50 @@ Document content:
     return system_prompt
     
 
+def ask_qwen(prompt):
+    response = ollama.chat(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        options={"num_ctx": CONTEXT_SIZE}
+    )
+    return response["message"]["content"]
 
+
+def chunk_text(text, size=6000, overlap=200):
+    chunks = []
+    start = 0
+    while start < len(text):
+        chunks.append(text[start:start + size])
+        start += size - overlap
+    return chunks
+
+
+def summarize_long_text(text):
+    parts = chunk_text(text)
+    summaries = []
+    for i, part in enumerate(parts, 1):
+        print(f"Reading part {i} of {len(parts)}...")
+        summaries.append(ask_qwen(
+            "Summarize this part of a document in 3 to 4 sentences:\n\n" + part
+        ))
+    while len("\n\n".join(summaries)) > 12000:
+        combined = "\n\n".join(summaries)
+        summaries = [
+            ask_qwen("Combine these summaries into one shorter summary:\n\n" + c)
+            for c in chunk_text(combined, 8000)
+        ]
+    return ask_qwen(
+        "These are summaries of consecutive parts of one document. "
+        "Combine them into one clear summary of the whole document:\n\n"
+        + "\n\n".join(summaries)
+    )
 # ==========================================
 # DOCUMENT MANAGEMENT
 # ==========================================
 
 def load_document(path):
 
-    global document_text, document_name
+    global document_text, document_name, full_document_text
 
     path = path.strip().strip('"')
 
@@ -326,6 +363,7 @@ def load_document(path):
             print("\nNo readable text found.")
             return
 
+        full_document_text = extracted_text
         document_text = extracted_text[:MAX_CHARS]
         document_name = os.path.basename(path)
 
@@ -432,6 +470,7 @@ while True:
 
         document_text = ""
         document_name = ""
+        full_document_text = ""
 
         print("\nDocument removed.")
         print("You can continue chatting normally.")
@@ -442,6 +481,20 @@ while True:
     elif command == "/clear":
 
         clear_conversation()
+        continue
+
+    # SUMMARIZE THE WHOLE DOCUMENT
+
+    elif "summar" in command and full_document_text:
+
+        print("\nSummarizing the whole document. This can take a while...")
+        summary = summarize_long_text(full_document_text)
+        print("\nQwen:", summary)
+
+        save_message(session_id, "user", question)
+        save_message(session_id, "assistant", summary)
+        messages.append({"role": "user", "content": question})
+        messages.append({"role": "assistant", "content": summary})
         continue
 
     # RETRIEVE OLD MEMORIES

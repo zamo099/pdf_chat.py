@@ -1,0 +1,4 @@
+customtkinter
+ollama
+pypdf
+PyMuPDF

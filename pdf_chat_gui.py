@@ -1,7 +1,7 @@
 import os 
 import re
 import uuid
-
+import json
 import queue
 import sqlite3
 from datetime import datetime
@@ -16,10 +16,10 @@ from pypdf import PdfReader
 # ==========================================
 
 MODEL = "qwen2.5:7b"
-MAX_CHARS = 6000
+MAX_CHARS = 30000
 RECENT_MESSAGES = 12
 MAX_RETRIEVED_MEMORIES = 5
-CONTEXT_SIZE = 8192
+CONTEXT_SIZE = 16384
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "qwen_memory.db")
@@ -244,6 +244,154 @@ def format_memories(memories):
 
     return "\n".join(formatted)
 
+def ask_qwen(prompt):
+    response = ollama.chat(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        options={"num_ctx": CONTEXT_SIZE}
+    )
+    return response["message"]["content"]
+
+# ==========================================
+# NOTES / ACTION ITEMS
+# ==========================================
+
+def initialise_notes_tables():
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                raw_text TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS action_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                task TEXT NOT NULL,
+                owner TEXT,
+                due_date TEXT,
+                priority TEXT,
+                done INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+
+def save_note(raw_text, summary, items):
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "INSERT INTO notes (raw_text, summary, created_at) VALUES (?, ?, ?)",
+            (raw_text, summary, datetime.now().isoformat())
+        )
+        note_id = cursor.lastrowid
+        for item in items:
+            connection.execute(
+                "INSERT INTO action_items "
+                "(note_id, task, owner, due_date, priority) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    note_id,
+                    item.get("task", ""),
+                    item.get("owner"),
+                    item.get("due_date"),
+                    item.get("priority", "medium"),
+                )
+            )
+    return note_id
+
+
+def get_action_items():
+    with get_connection() as connection:
+        return connection.execute("""
+            SELECT id, task, owner, due_date, priority, done
+            FROM action_items
+            ORDER BY done ASC,
+                     CASE priority
+                         WHEN 'high' THEN 0
+                         WHEN 'medium' THEN 1
+                         ELSE 2
+                     END,
+                     due_date IS NULL, due_date
+        """).fetchall()
+
+
+def set_item_done(item_id, done):
+    with get_connection() as connection:
+        connection.execute(
+            "UPDATE action_items SET done = ? WHERE id = ?",
+            (1 if done else 0, item_id)
+        )
+
+
+NOTES_PROMPT = """You turn messy notes into a summary and action items.
+
+Reply with JSON only, no other text, in exactly this shape:
+{"summary": "2 to 3 sentence summary",
+ "items": [
+   {"task": "what must be done",
+    "owner": "person's name, or null if the text does not say",
+    "due_date": "YYYY-MM-DD, or null if the text does not give one",
+    "priority": "high, medium or low"}
+ ]}
+
+Rules:
+- Never invent an owner or a due date. Use null when it is not stated.
+- Today's date is {today}. Use it to turn words like "Friday" into a date.
+- Only include real tasks that someone has to do.
+
+NOTES:
+"""
+
+
+def process_notes(raw_text):
+    prompt = NOTES_PROMPT.replace(
+        "{today}", datetime.now().strftime("%Y-%m-%d")
+    ) + raw_text
+
+    response = ollama.chat(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        format="json",
+        options={"num_ctx": CONTEXT_SIZE}
+    )
+    data = json.loads(response["message"]["content"])
+    summary = str(data.get("summary", "")).strip()
+    items = data.get("items", [])
+    if not isinstance(items, list):
+        items = []
+    return summary, [i for i in items if isinstance(i, dict) and i.get("task")]
+
+def chunk_text(text, size=10000, overlap=200):
+    chunks = []
+    start = 0
+    while start < len(text):
+        chunks.append(text[start:start + size])
+        start += size - overlap
+    return chunks
+
+
+def summarize_long_text(text, progress=None):
+    parts = chunk_text(text)
+    summaries = []
+    for i, part in enumerate(parts, 1):
+        if progress:
+            progress(f"Reading part {i} of {len(parts)}...")
+        summaries.append(ask_qwen(
+            "Summarize this part of a document in 3 to 4 sentences:\n\n" + part
+        ))
+    while len("\n\n".join(summaries)) > 12000:
+        combined = "\n\n".join(summaries)
+        summaries = [
+            ask_qwen("Combine these summaries into one shorter summary:\n\n" + c)
+            for c in chunk_text(combined, 8000)
+        ]
+    return ask_qwen(
+        "These are summaries of consecutive parts of one document. "
+        "Combine them into one clear summary of the whole document:\n\n"
+        + "\n\n".join(summaries)
+    )
 
 # ==========================================
 # THE APP WINDOW
@@ -267,11 +415,14 @@ class QwenApp(ctk.CTk):
 
         self.document_text = ""
         self.document_name = ""
+        self.document_is_pdf = False
+        self.pdf_chapters = []
         self.busy = False
         self.results = queue.Queue()
 
         try:
             initialise_database()
+            initialise_notes_tables()
             self.session_id = get_latest_session()
         except sqlite3.Error as error:
             self.destroy()
@@ -322,7 +473,7 @@ Document name: {self.document_name}
 
 Document content:
 
-{self.document_text}
+{self.document_text[:MAX_CHARS]}
 """
 
         return prompt
@@ -337,7 +488,7 @@ Document content:
         # Top bar
         top = ctk.CTkFrame(self, corner_radius=0)
         top.grid(row=0, column=0, sticky="ew")
-        top.grid_columnconfigure(3, weight=1)
+        top.grid_columnconfigure(4, weight=1)
 
         ctk.CTkButton(
             top, text="Load PDF", width=100,
@@ -356,11 +507,22 @@ Document content:
             command=self.new_chat
         ).grid(row=0, column=2, padx=6, pady=10)
 
+        self.summarize_button = ctk.CTkButton(
+            top, text="Summarize", width=100,
+            command=self.summarize_document, state="disabled"
+        )
+        self.summarize_button.grid(row=0, column=3, padx=6, pady=10, sticky="w")
+        ctk.CTkButton(
+            top, text="Notes", width=100,
+            fg_color="#6a1b9a", hover_color="#7b1fa2",
+            command=self.open_notes
+        ).grid(row=0, column=5, padx=6, pady=10)
+
         self.status = ctk.CTkLabel(
             top, text="Ready. No document loaded.",
             anchor="e"
         )
-        self.status.grid(row=0, column=3, padx=12, sticky="e")
+        self.status.grid(row=0, column=4, padx=12, sticky="e")
 
         # Chat area
         self.chat = ctk.CTkTextbox(
@@ -440,14 +602,33 @@ Document content:
                 self.update_idletasks()
 
                 reader = PdfReader(path)
-                extracted_text = ""
-
+                page_texts = []
                 for page in reader.pages:
-                    extracted_text += (page.extract_text() or "") + "\n"
+                    page_text = page.extract_text() or ""
+                    # Layout mode can recover text from PDFs whose content
+                    # stream is difficult for pypdf's default parser to read.
+                    if not page_text.strip():
+                        page_text = page.extract_text(extraction_mode="layout") or ""
+                    page_texts.append(page_text)
+
+                # Some selectable-text PDFs use font encodings that pypdf
+                # cannot decode. Use PyMuPDF as a fallback when installed.
+                if not any(text.strip() for text in page_texts):
+                    try:
+                        import fitz
+
+                        with fitz.open(path) as fallback_reader:
+                            page_texts = [page.get_text("text") for page in fallback_reader]
+                    except ImportError:
+                        pass
+
+                extracted_text = "\n".join(page_texts)
+                chapters = self.extract_pdf_chapters(reader, page_texts)
 
             elif extension in [".txt", ".md", ".csv"]:
                 with open(path, "r", encoding="utf-8-sig") as file:
                     extracted_text = file.read()
+                chapters = []
 
             else:
                 self.append("Unsupported document format.\n\n", "info")
@@ -459,31 +640,190 @@ Document content:
                 self.status.configure(text="Ready.")
                 return
 
-            self.document_text = extracted_text[:MAX_CHARS]
+            self.document_is_pdf = extension == ".pdf"
+            self.pdf_chapters = chapters if self.document_is_pdf else []
+            self.document_text = extracted_text
             self.document_name = os.path.basename(path)
 
             self.status.configure(text=f"Document: {self.document_name}")
-            self.append(
-                f"Document loaded: {self.document_name}\n", "info"
-            )
-
-            if len(extracted_text) > MAX_CHARS:
-                self.append(
-                    "Only the first 6,000 characters are being used.\n",
-                    "info"
-                )
+            self.summarize_button.configure()
+            self.summarize_button.configure(state="normal")
+            self.append(f"Document loaded: {self.document_name}\n", "info")
+            
 
             self.append("\n", "info")
+        
+
+        
 
         except Exception as error:
             self.status.configure(text="Ready.")
             self.append(f"Document loading error: {error}\n\n", "info")
 
+    def open_notes(self):
+        win = ctk.CTkToplevel(self)
+        win.title("Notes and Action Items")
+        win.geometry("760x680")
+        win.grab_set()
+
+        ctk.CTkLabel(win, text="Paste your messy notes below:").pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        box = ctk.CTkTextbox(win, height=200, wrap="word")
+        box.pack(fill="x", padx=12)
+
+        status = ctk.CTkLabel(win, text="", anchor="w")
+        status.pack(fill="x", padx=12, pady=4)
+
+        summary_label = ctk.CTkLabel(
+            win, text="", anchor="w", justify="left", wraplength=720
+        )
+        summary_label.pack(fill="x", padx=12, pady=4)
+
+        items_frame = ctk.CTkScrollableFrame(win, label_text="Action items")
+        items_frame.pack(fill="both", expand=True, padx=12, pady=8)
+
+        def refresh_items():
+            for child in items_frame.winfo_children():
+                child.destroy()
+
+            items = get_action_items()
+
+            if not items:
+                ctk.CTkLabel(
+                    items_frame,
+                    text="No action items found yet.",
+                    text_color="gray"
+                ).pack(pady=15)
+                return
+
+            for item in items:
+                item_id, task, owner, due, priority, done = item
+
+                text = (
+                    f"[{priority or 'medium'}] {task} | "
+                    f"Owner: {owner or 'unknown'} | "
+                    f"Due: {due or 'none'}"
+                )
+
+                var = ctk.BooleanVar(value=bool(done))
+
+                ctk.CTkCheckBox(
+                    items_frame,
+                    text=text,
+                    variable=var,
+                    command=lambda i=item_id, v=var: (
+                        set_item_done(i, v.get()),
+                        refresh_items()
+                    )
+                ).pack(anchor="w", pady=3)
+
+        def finish(result):
+            status.configure(text="Done.")
+            summary_label.configure(text="Summary: " + result["summary"])
+            process_button.configure(state="normal")
+            refresh_items()
+
+        def fail(message):
+            status.configure(text="Error: " + message)
+            process_button.configure(state="normal")
+
+        def worker(text):
+            try:
+                summary, items = process_notes(text)
+                save_note(text, summary, items)
+                result = {"summary": summary}
+                win.after(0, lambda: finish(result))
+            except Exception as error:
+                win.after(0, lambda: fail(str(error)))
+
+        def run():
+            text = box.get("1.0", "end").strip()
+            if not text:
+                return
+            process_button.configure(state="disabled")
+            status.configure(text="Qwen is reading your notes...")
+            import threading
+            threading.Thread(target=worker, args=(text,), daemon=True).start()
+
+        process_button = ctk.CTkButton(win, text="Process notes", command=run)
+        process_button.pack(pady=(0, 12))
+        refresh_items()
+
     def unload_document(self):
         self.document_text = ""
         self.document_name = ""
+        self.document_is_pdf = False
+        self.pdf_chapters = []
+        self.summarize_button.configure(state="disabled")
         self.status.configure(text="Ready. No document loaded.")
         self.append("Document removed.\n\n", "info")
+
+    @staticmethod
+    def extract_pdf_chapters(reader, page_texts):
+        """Use PDF bookmarks as chapter boundaries, or summarize pages individually."""
+        chapters = []
+        try:
+            outlines = reader.outline
+            for item in outlines:
+                if isinstance(item, list):
+                    continue
+                title = getattr(item, "title", "").strip()
+                if title:
+                    page_index = reader.get_destination_page_number(item)
+                    if page_index >= 0:
+                        chapters.append((page_index, title))
+        except Exception:
+            chapters = []
+
+        chapters.sort(key=lambda chapter: chapter[0])
+        # Remove duplicate destinations while keeping their first title.
+        chapters = list(dict((page, title) for page, title in chapters).items())
+        if chapters:
+            result = []
+            for index, (start, title) in enumerate(chapters):
+                end = chapters[index + 1][0] if index + 1 < len(chapters) else len(page_texts)
+                text = "\n".join(page_texts[start:end]).strip()
+                if text:
+                    result.append((title, text))
+            if result:
+                return result
+
+        return [
+            (f"Page {index + 1}", text.strip())
+            for index, text in enumerate(page_texts) if text.strip()
+        ]
+
+    def summarize_document(self):
+        if self.busy or not self.document_text:
+            return
+
+        self.busy = True
+        self.send_button.configure(state="disabled")
+        self.summarize_button.configure(state="disabled")
+        self.status.configure(text="Summarizing the whole document...")
+        self.append(f"You: Summarize {self.document_name}.\n\n", "user")
+
+        import threading
+        try:
+            threading.Thread(
+                target=self.summarize_worker,
+                args=(self.document_text,),
+                daemon=True
+            ).start()
+        except RuntimeError as error:
+            self.on_error(f"Could not start the AI request: {error}")
+
+    def summarize_worker(self, text):
+        try:
+            def progress(message):
+                self.after(0, lambda: self.status.configure(text=message))
+
+            summary = summarize_long_text(text, progress)
+            self.results.put(("summary", "", summary))
+        except Exception as error:
+            self.results.put(("summary_error", "", str(error))) 
+
 
     def new_chat(self):
 
@@ -573,6 +913,11 @@ Document content:
 
                 if kind == "answer":
                     self.on_answer(question, payload)
+                elif kind == "summary":
+                    self.on_summary(payload)
+                elif kind == "summary_error":
+                    self.append(f"AI connection error: {payload}\n\n", "info")
+                    self.finish_request()
                 else:
                     self.on_error(payload)
 
@@ -605,9 +950,16 @@ Document content:
         self.append(f"AI connection error: {error_text}\n\n", "info")
         self.finish_request()
 
+    def on_summary(self, summary):
+        self.append(f"Qwen: Summary of {self.document_name}\n\n{summary}\n\n", "assistant")
+        self.finish_request()
+
     def finish_request(self):
         self.busy = False
         self.send_button.configure(state="normal")
+        self.summarize_button.configure(
+    state="normal" if self.document_text else "disabled"
+)
 
         if self.document_name:
             self.status.configure(text=f"Document: {self.document_name}")
